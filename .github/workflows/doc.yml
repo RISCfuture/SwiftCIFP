@@ -7,8 +7,6 @@ on:
 
 permissions:
   contents: read
-  pages: write
-  id-token: write
 
 concurrency:
   group: pages
@@ -20,11 +18,13 @@ jobs:
     # CoreLocation symbols live behind #if canImport(CoreLocation), so the
     # published documentation is built on macOS to include them.
     runs-on: macos-26
+    permissions:
+      contents: read
     steps:
       - uses: actions/checkout@v7.0.1
       - uses: SwiftyLab/setup-swift@v1.14.2
         with:
-          swift-version: "6.4"
+          swift-version: "6.4.2"
       - name: Cache SwiftPM build products
         uses: actions/cache@v6.1.0
         with:
@@ -37,6 +37,7 @@ jobs:
         run: |
           swift package --allow-writing-to-directory docs \
             generate-documentation --target SwiftCIFP \
+            --warnings-as-errors \
             --disable-indexing \
             --transform-for-static-hosting \
             --hosting-base-path SwiftCIFP \
@@ -53,6 +54,9 @@ jobs:
     name: Deploy to GitHub Pages
     needs: build
     runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
