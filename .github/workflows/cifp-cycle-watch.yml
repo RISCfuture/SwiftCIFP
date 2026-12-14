@@ -248,6 +248,7 @@ jobs:
             echo "ERROR_LOG=$RUNNER_TEMP/errors.log"
             echo "COUNTS=$RUNNER_TEMP/counts.tsv"
             echo "DRIFT=$RUNNER_TEMP/drift.tsv"
+            echo "NEW_ERROR_LOG=$RUNNER_TEMP/new-errors.log"
           } >> "$GITHUB_ENV"
 
       - uses: SwiftyLab/setup-swift@v1.14.2
@@ -291,6 +292,11 @@ jobs:
 
           gh api "repos/$GH_REPO/actions/artifacts/$id/zip" > previous.zip
           unzip -o -q previous.zip -d previous
+
+          # An empty log is still a baseline: it says the previous cycle had no errors to carry.
+          if [ -f previous/errors.log ]; then
+            echo "errors-found=true" >> "$GITHUB_OUTPUT"
+          fi
 
           # A run that died before writing its counts still uploaded its log, so the artifact
           # existing does not mean there is anything to compare against.
@@ -346,6 +352,7 @@ jobs:
         if: always() && steps.parse.outcome != 'skipped'
         env:
           BASELINE_FOUND: ${{ steps.baseline.outputs.found }}
+          ERRORS_BASELINE_FOUND: ${{ steps.baseline.outputs.errors-found }}
         run: |
           set -euo pipefail
 
@@ -379,8 +386,36 @@ jobs:
             ' previous/counts.tsv "$COUNTS" > "$DRIFT"
           fi
 
+          # Defects in the FAA's own data stay in the file cycle after cycle, so only errors the
+          # previous cycle's log lacks are news. An error's line number moves whenever records are
+          # added or removed ahead of it, so errors are matched on their text with line numbers
+          # taken out, and counted, so a second copy of a known error is still new.
+          [ -f "$ERROR_LOG" ] || : > "$ERROR_LOG"
+          if [ "${ERRORS_BASELINE_FOUND:-false}" = "true" ]; then
+            awk '
+              function key(entry) { gsub(/line [0-9,]+/, "line #", entry); return entry }
+              function settle() {
+                if (entry == "") return
+                if (inBaseline) known[key(entry)]++
+                else if (known[key(entry)] > 0) known[key(entry)]--
+                else printf "%s", entry
+                entry = ""
+              }
+              FNR == 1 { settle(); inBaseline = (FILENAME == ARGV[1]) }
+              /^Error/ { settle() }
+              { entry = entry $0 "\n" }
+              END { settle() }
+            ' previous/errors.log "$ERROR_LOG" > "$NEW_ERROR_LOG"
+            newErrors=$(grep -c '^Error' "$NEW_ERROR_LOG" || true)
+          else
+            cp "$ERROR_LOG" "$NEW_ERROR_LOG"
+            newErrors=${errors:-unknown}
+          fi
+          [ -n "$errors" ] || newErrors=unknown
+
           {
             echo "errors=${errors:-unknown}"
+            echo "new-errors=$newErrors"
             echo "declared=${declared:-unknown}"
             echo "cycle-mismatch=$mismatch"
             echo "drift=$(wc -l < "$DRIFT" | tr -d ' ')"
@@ -390,6 +425,7 @@ jobs:
         if: always() && steps.parse.outcome != 'skipped'
         env:
           ERRORS: ${{ steps.verdict.outputs.errors }}
+          NEW_ERRORS: ${{ steps.verdict.outputs.new-errors }}
           DECLARED: ${{ steps.verdict.outputs.declared }}
           MISMATCH: ${{ steps.verdict.outputs.cycle-mismatch }}
           DRIFT_COUNT: ${{ steps.verdict.outputs.drift }}
@@ -403,7 +439,7 @@ jobs:
             echo "- Effective: $CYCLE_DATE, in $DAYS_OUT day(s)"
             echo "- Published by the FAA: \`$PUBLISHED\`"
             echo "- Cycle the archive declares: \`$DECLARED\`"
-            echo "- Parse errors: **$ERRORS**"
+            echo "- Parse errors: **$ERRORS**, **$NEW_ERRORS** not in $PREVIOUS_CYCLE's report"
             echo "- Tool exit status: ${STATUS:-unknown}"
 
             if [ "$MISMATCH" = "true" ]; then
@@ -437,18 +473,19 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Open or update the cycle's issue
-        # Drift and a declared-cycle mismatch file an issue as readily as a parse error: each is a
-        # way for the distribution to go wrong that produces no errors of its own.
+        # Drift and a declared-cycle mismatch file an issue as readily as a new parse error: each
+        # is a way for the distribution to go wrong that produces no errors of its own.
         if: >-
           always() && steps.parse.outcome != 'skipped'
           && (steps.parse.outputs.status != '0'
-              || steps.verdict.outputs.errors != '0'
+              || steps.verdict.outputs.new-errors != '0'
               || steps.verdict.outputs.drift != '0'
               || steps.verdict.outputs.cycle-mismatch == 'true')
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           ERRORS: ${{ steps.verdict.outputs.errors }}
+          NEW_ERRORS: ${{ steps.verdict.outputs.new-errors }}
           DECLARED: ${{ steps.verdict.outputs.declared }}
           MISMATCH: ${{ steps.verdict.outputs.cycle-mismatch }}
           DRIFT_COUNT: ${{ steps.verdict.outputs.drift }}
@@ -464,7 +501,7 @@ jobs:
             echo "$CYCLE_DATE) found problems."
             echo
             echo "- Source: \`$URL\`"
-            echo "- Parse errors: **$ERRORS**"
+            echo "- Parse errors: **$ERRORS**, **$NEW_ERRORS** not in $PREVIOUS_CYCLE's report"
             echo "- Tool exit status: ${STATUS:-unknown}"
             echo
             echo "[View the run]($RUN_URL) - the \`cifp-report-$CYCLE\` artifact holds the summary,"
@@ -496,13 +533,18 @@ jobs:
               echo
             fi
 
-            if [ -s "$ERROR_LOG" ]; then
-              echo "### Error samples"
+            if [ -s "$NEW_ERROR_LOG" ]; then
+              echo "### New error samples"
               echo
               echo '```'
-              head -c 8000 "$ERROR_LOG"
+              head -c 8000 "$NEW_ERROR_LOG"
               echo '```'
-            elif [ ! -s "$SUMMARY" ]; then
+              echo
+            fi
+            if [ -s "$ERROR_LOG" ] && ! cmp -s "$ERROR_LOG" "$NEW_ERROR_LOG"; then
+              echo "Errors already reported for $PREVIOUS_CYCLE are left out here; the artifact's"
+              echo "\`errors.log\` holds them all."
+            elif [ ! -s "$SUMMARY" ] && [ ! -s "$ERROR_LOG" ]; then
               echo "The tool produced neither a report nor any error output; see the run log."
             fi
           } > issue-body.md
@@ -524,6 +566,7 @@ jobs:
         if: always() && steps.parse.outcome != 'skipped'
         env:
           ERRORS: ${{ steps.verdict.outputs.errors }}
+          NEW_ERRORS: ${{ steps.verdict.outputs.new-errors }}
           DRIFT_COUNT: ${{ steps.verdict.outputs.drift }}
           MISMATCH: ${{ steps.verdict.outputs.cycle-mismatch }}
           STATUS: ${{ steps.parse.outputs.status }}
@@ -532,12 +575,14 @@ jobs:
 
           if [ "${STATUS:-1}" != "0" ]; then
             echo "::error::Cycle $CYCLE did not finish parsing; an issue has been filed."
-          elif [ "${ERRORS:-unknown}" != "0" ]; then
-            echo "::error::Cycle $CYCLE reported $ERRORS parse error(s); an issue has been filed."
+          elif [ "${NEW_ERRORS:-unknown}" != "0" ]; then
+            echo "::error::Cycle $CYCLE reported $NEW_ERRORS new parse error(s); an issue has been filed."
           elif [ "$MISMATCH" = "true" ]; then
             echo "::error::Cycle $CYCLE declares the wrong cycle; an issue has been filed."
           elif [ "${DRIFT_COUNT:-0}" != "0" ]; then
-            echo "::warning::Cycle $CYCLE parsed cleanly but $DRIFT_COUNT record type(s) drifted."
+            echo "::warning::Cycle $CYCLE parsed but $DRIFT_COUNT record type(s) drifted; an issue has been filed."
+          elif [ "${ERRORS:-0}" != "0" ]; then
+            echo "::warning::Cycle $CYCLE reported $ERRORS parse error(s), all already in $PREVIOUS_CYCLE's report."
           else
             echo "Cycle $CYCLE parsed cleanly with no count drift."
           fi
